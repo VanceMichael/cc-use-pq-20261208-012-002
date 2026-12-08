@@ -54,11 +54,11 @@ export function registerShipment(db: WarehouseDatabase, input: unknown): Shipmen
   const body = object(input, 'shipment');
   const id = identifier(body.id, 'shipmentId');
   const destination = identifier(body.destination, 'destination');
-  const grades = array(body.allowedGrades, 'allowedGrades', 1, 2).map((value) => {
-    if (value === 'A' || value === 'B') {
+  const grades = array(body.allowedGrades, 'allowedGrades', 1, 3).map((value) => {
+    if (value === 'A' || value === 'B' || value === 'C') {
       return value;
     }
-    throw new WireError('FIELD', '出口接收等级需为 A 或 B', { field: 'allowedGrades' });
+    throw new WireError('FIELD', '出口接收等级需为 A、B 或 C', { field: 'allowedGrades' });
   });
   if (new Set(grades).size !== grades.length) {
     throw new WireError('FIELD', '出口接收等级重复', { field: 'allowedGrades' });

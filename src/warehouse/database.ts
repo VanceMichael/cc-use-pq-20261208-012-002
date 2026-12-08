@@ -52,6 +52,8 @@ const SCHEMA = `
   CREATE TABLE slots (
     shipment TEXT NOT NULL, load TEXT NOT NULL, position INTEGER NOT NULL,
     carton TEXT NOT NULL, grams INTEGER NOT NULL,
+    grade_note TEXT CHECK (grade_note IS NULL OR grade_note IN ('A','B','C')),
+    weight_source TEXT CHECK (weight_source IS NULL OR weight_source IN ('PACK_SCALE','LOAD_SCALE')),
     PRIMARY KEY (shipment, load, position),
     UNIQUE (shipment, load, carton),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet),
@@ -68,7 +70,13 @@ const SCHEMA = `
     PRIMARY KEY (shipment, load),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
   ) STRICT;
-  PRAGMA user_version = 1;
+  PRAGMA user_version = 2;
+`;
+
+const MIGRATE_V1_TO_V2 = `
+  ALTER TABLE slots ADD COLUMN grade_note TEXT;
+  ALTER TABLE slots ADD COLUMN weight_source TEXT;
+  PRAGMA user_version = 2;
 `;
 
 export class WarehouseError extends Error {
@@ -99,7 +107,10 @@ export class WarehouseDatabase {
         const version = this.one<{ user_version: number }>('PRAGMA user_version')?.user_version;
         if (version === 0) {
           this.sql.exec(SCHEMA);
-        } else if (version !== 1) {
+        } else if (version === 1) {
+          // 旧台账的 slots 没有混级注记列：补齐后继续使用，既有包与回执不受影响。
+          this.sql.exec(MIGRATE_V1_TO_V2);
+        } else if (version !== 2) {
           throw new WarehouseError('SCHEMA_VERSION', '仓储数据文件版本不受支持', {}, 500);
         }
       });

@@ -53,7 +53,7 @@ export function recordLoad(db: WarehouseDatabase, shipment: Shipment, packet: Lo
   `);
   const findClaim = db.sql.prepare('SELECT load FROM carton_claims WHERE shipment = ? AND carton = ?');
   const insertSlot = db.sql.prepare(
-    'INSERT INTO slots (shipment, load, position, carton, grams) VALUES (?, ?, ?, ?, ?)',
+    'INSERT INTO slots (shipment, load, position, carton, grams, grade_note, weight_source) VALUES (?, ?, ?, ?, ?, ?, ?)',
   );
   const claimCarton = db.sql.prepare('INSERT INTO carton_claims (shipment, carton, load) VALUES (?, ?, ?)');
   const seen = new Set<string>();
@@ -76,11 +76,24 @@ export function recordLoad(db: WarehouseDatabase, shipment: Shipment, packet: Lo
     if (carton.grams !== slot.grams) {
       throw new WarehouseError('SLOT_WEIGHT', '装柜扫码重量与装箱记录不符', slotContext, 422);
     }
+    if (slot.grade !== undefined && slot.grade !== carton.grade) {
+      // 新混级装柜机逐货位声明的适用等级必须与分选/装箱证据等级一致；
+      // 不一致属于会改变等级口径的内容，整包回滚且该柜不可签放。
+      throw new WarehouseError(
+        'SLOT_GRADE_MISMATCH',
+        '货位注记的适用等级与装箱证据等级不符，无法确认该货位等级',
+        { ...slotContext, annotatedGrade: slot.grade, recordedGrade: carton.grade },
+        422,
+      );
+    }
     const claim = findClaim.get(shipmentId, slot.cartonId) as { load: string } | undefined;
     if (claim) {
       throw new WarehouseError('CARTON_CLAIMED', '该箱已由另一柜占用', { ...slotContext, activeLoad: claim.load });
     }
-    insertSlot.run(shipmentId, packetId, slot.position, slot.cartonId, slot.grams);
+    insertSlot.run(
+      shipmentId, packetId, slot.position, slot.cartonId, slot.grams,
+      slot.grade ?? null, slot.weightSource ?? null,
+    );
     claimCarton.run(shipmentId, slot.cartonId, packetId);
   }
 }

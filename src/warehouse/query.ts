@@ -89,8 +89,12 @@ export function loadDetail(db: WarehouseDatabase, shipmentId: string, loadId: st
   return db.transaction(() => {
     const load = requireManifest(db, shipmentId, loadId);
     const slots = db.all(`
-      SELECT s.position, s.carton, s.grams, c.grade, c.packet AS packing_packet
-      FROM slots s JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
+      SELECT s.position, s.carton, s.grams, c.grade, c.packet AS packing_packet,
+             p.digest AS packing_digest,
+             s.grade_note AS annotated_grade, s.weight_source AS weight_source
+      FROM slots s
+      JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
+      JOIN packets p ON p.shipment = c.shipment AND p.id = c.packet
       WHERE s.shipment = ? AND s.load = ? ORDER BY s.position
     `, shipmentId, loadId);
     const status = load.released_at !== null ? 'released' : load.canceled_at !== null ? 'canceled' : 'staged';

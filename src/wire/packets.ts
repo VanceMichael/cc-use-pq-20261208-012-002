@@ -3,6 +3,45 @@ import { array, object, Reader, WireError, Writer } from './fields.js';
 
 export const GRADES = ['A', 'B', 'C'] as const;
 export type Grade = typeof GRADES[number];
+
+/**
+ * 货位重量的称重来源。
+ * - PACK_SCALE：重量取自装箱机秤的装箱申报（与装箱记录、装箱包摘要同源）。
+ * - LOAD_SCALE：重量取自装柜机现场扫码秤。
+ * 旧装柜机的 SLOT 记录不带来源注记，按装箱记录核对，不臆造来源。
+ */
+export const WEIGHT_SOURCES = ['PACK_SCALE', 'LOAD_SCALE'] as const;
+export type WeightSource = typeof WEIGHT_SOURCES[number];
+export const WEIGHT_SOURCE_CODES: Readonly<Record<WeightSource, number>> = {
+  PACK_SCALE: 1,
+  LOAD_SCALE: 2,
+};
+const CODE_TO_WEIGHT_SOURCE: readonly (WeightSource | undefined)[] = [
+  undefined,
+  'PACK_SCALE',
+  'LOAD_SCALE',
+];
+
+/**
+ * 容忍调用方使用的来源别名（JSON 夹具、旧脚本等），统一归一到线协议枚举。
+ * 二进制记录只写枚举码，解码结果始终是规范枚举值。
+ */
+export function weightSource(value: unknown): WeightSource {
+  if (value === 'PACK_SCALE' || value === 'LOAD_SCALE') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const normalized = value.trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (normalized === 'PACK' || normalized === 'PACKING' || normalized === 'PACK_SCALE' || normalized === 'PACKSCALE') {
+      return 'PACK_SCALE';
+    }
+    if (normalized === 'LOAD' || normalized === 'LOADING' || normalized === 'LOAD_SCALE' || normalized === 'LOADSCALE') {
+      return 'LOAD_SCALE';
+    }
+  }
+  throw new WireError('FIELD', '称重来源须为 PACK_SCALE 或 LOAD_SCALE', { field: 'weightSource' });
+}
+
 export const MAX_BIN_ITEMS = 2000;
 export const MAX_BIN_GRAMS = 800_000;
 export const MAX_CARTON_GRAMS = 40_000;
@@ -27,7 +66,19 @@ export type Bin = {
 
 export type Portion = { binId: string; count: number; grams: number };
 export type Carton = { id: string; grade: Grade; grams: number; portions: Portion[] };
-export type Slot = { position: number; cartonId: string; grams: number };
+/**
+ * 货位（箱序）。旧装柜机的 tag-18 记录只有 position/cartonId/grams；
+ * 新混级装柜机的 tag-19 记录额外携带逐货位适用等级注记与称重来源。
+ */
+export type Slot = {
+  position: number;
+  cartonId: string;
+  grams: number;
+  /** 新混级装柜机上报的该货位适用等级；旧记录缺省 */
+  grade?: Grade;
+  /** 该货位申报重量的称重来源；旧记录缺省 */
+  weightSource?: WeightSource;
+};
 
 export type SortPacket = Header & { kind: 'sort'; bins: Bin[] };
 export type PackPacket = Header & { kind: 'pack'; cartons: Carton[] };
@@ -48,6 +99,8 @@ const MANIFEST = 1;
 const BIN = 16;
 const CARTON = 17;
 const SLOT = 18;
+/** 混级货位注记记录：在旧 SLOT 三字段后追加等级码与称重来源码 */
+const SLOT_GRADE = 19;
 
 function reader(frame: Frame, expected: number): Reader {
   const row = new Reader(frame.bytes, frame.offset, frame.index);
@@ -156,13 +209,67 @@ function decodeSlot(frame: Frame): Slot {
   return slot;
 }
 
+function decodeGradeSlot(frame: Frame): Slot {
+  const row = reader(frame, SLOT_GRADE);
+  const position = row.number('position', 2, 1, MAX_FRAMES - 1);
+  const cartonId = row.id('cartonId');
+  const grams = row.number('grams', 4, 1, MAX_CARTON_GRAMS);
+  const gradeDetail = row.detail('grade');
+  const gradeCode = row.u8('grade');
+  if (gradeCode > GRADES.length - 1) {
+    throw new WireError(
+      'SLOT_GRADE_UNKNOWN',
+      `货位 ${position} 的必需等级注记无法辨认（等级码 ${gradeCode}），该柜不能签放`,
+      { ...gradeDetail, position },
+    );
+  }
+  const grade = GRADES[gradeCode] as Grade;
+  const sourceDetail = row.detail('weightSource');
+  const sourceCode = row.u8('weightSource');
+  const weightSource = CODE_TO_WEIGHT_SOURCE[sourceCode];
+  if (weightSource === undefined) {
+    throw new WireError(
+      'SLOT_SOURCE_UNKNOWN',
+      `货位 ${position} 的称重来源注记无法辨认（来源码 ${sourceCode}），该柜不能签放`,
+      { ...sourceDetail, position },
+    );
+  }
+  row.end();
+  return { position, cartonId, grams, grade, weightSource };
+}
+
+function decodeLoadRow(frame: Frame): Slot {
+  // 标签是每条记录的首字节；旧标签 18 走原解析，新标签 19 走混级注记解析，
+  // 其余标签沿用 reader() 的 RECORD_TYPE 拒绝（含帧位置细节）。
+  if (frame.bytes[0] === SLOT_GRADE) {
+    return decodeGradeSlot(frame);
+  }
+  return decodeSlot(frame);
+}
+
 function encodeSlot(input: unknown): Buffer {
   const slot = object(input, 'slot');
+  const grade = slot.grade;
+  // 兼容个别调用方使用 weighSource 命名；线协议与解码结果统一为 weightSource。
+  const weightSourceValue = slot.weightSource ?? slot.weighSource;
+  if (grade !== undefined || weightSourceValue !== undefined) {
+    return encodeGradeSlot(slot, grade, weightSourceValue);
+  }
   return new Writer().u8(SLOT)
     .number(slot.position, 'position', 2, 1, MAX_FRAMES - 1)
     .id(slot.cartonId, 'cartonId')
     .number(slot.grams, 'grams', 4, 1, MAX_CARTON_GRAMS)
     .finish();
+}
+
+function encodeGradeSlot(slot: Record<string, unknown>, grade: unknown, weightSourceValue: unknown): Buffer {
+  // 混级货位记录中等级与来源都是必需注记：缺失或不可辨认在编码侧即拒绝，
+  // 与解码侧的 SLOT_GRADE_UNKNOWN / SLOT_SOURCE_UNKNOWN 形成对称约束。
+  const row = writeGrade(new Writer().u8(SLOT_GRADE)
+    .number(slot.position, 'position', 2, 1, MAX_FRAMES - 1)
+    .id(slot.cartonId, 'cartonId')
+    .number(slot.grams, 'grams', 4, 1, MAX_CARTON_GRAMS), grade);
+  return row.u8(WEIGHT_SOURCE_CODES[weightSource(weightSourceValue)]).finish();
 }
 
 export function decodePacket(bytes: Buffer): { packet: Packet; digest: string } {
@@ -188,7 +295,7 @@ export function decodePacket(bytes: Buffer): { packet: Packet; digest: string } 
       const seal = row.id('seal');
       const grams = row.number('loadGrams', 4, 1, MAX_LOAD_GRAMS);
       row.end('manifest');
-      packet = { ...header, kind: 'load', containerId, seal, grams, slots: rows.map(decodeSlot) };
+      packet = { ...header, kind: 'load', containerId, seal, grams, slots: rows.map(decodeLoadRow) };
     }
   }
   return { packet, digest };

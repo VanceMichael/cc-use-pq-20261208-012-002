@@ -2,6 +2,8 @@ export type ErrorDetail = {
   offset?: number;
   frame?: number;
   field?: string;
+  /** 混级货位注记无法确认时，指向装柜包中的货位序号（从 1 起） */
+  position?: number;
 };
 
 export class WireError extends Error {

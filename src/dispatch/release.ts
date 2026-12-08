@@ -1,4 +1,5 @@
 import { digestHex, identifier, object, quantity } from '../wire/fields.js';
+import type { WeightSource } from '../wire/packets.js';
 import { WarehouseDatabase, WarehouseError } from '../warehouse/database.js';
 import { checkWindow, requireShipment } from '../warehouse/intake.js';
 import { requireManifest, type Manifest } from '../warehouse/loading.js';
@@ -6,7 +7,7 @@ import { decodeReceipt, encodeReceipt, type CartonEvidence } from './receipt.js'
 
 type Confirmation = { digest: string; seal: string; at: number };
 type SavedRelease = { operator: string; confirmed_at: number; digest: string; body: Uint8Array };
-type ReleaseResult = { outcome: 'released' | 'duplicate'; digest: string; confirmedAt: number };
+type ReleaseResult = { outcome: 'released' | 'duplicate'; digest: string; confirmedAt: number; format: 'CQR1' | 'CQR2' };
 
 function confirmation(input: Record<string, unknown>): Confirmation {
   return {
@@ -69,11 +70,21 @@ export function confirmRelease(db: WarehouseDatabase, shipmentId: string, loadId
       if (existing.operator !== operator || existing.confirmed_at !== check.at) {
         throw new WarehouseError('RELEASE_CONFLICT', '已签放的柜具有不同的经办人或确认时间', { loadId });
       }
-      return { outcome: 'duplicate', digest: existing.digest, confirmedAt: existing.confirmed_at };
+      const format = Buffer.from(existing.body).subarray(0, 4).toString('ascii') === 'CQR2'
+        ? 'CQR2' as const : 'CQR1' as const;
+      return { outcome: 'duplicate', digest: existing.digest, confirmedAt: existing.confirmed_at, format };
     }
     checkWindow(shipment, check.at);
-    const cartons = db.all<CartonEvidence>(`
-      SELECT s.position, s.carton AS cartonId, s.grams, c.grade, p.digest AS packingDigest
+    const rows = db.all<{
+      position: number;
+      cartonId: string;
+      grams: number;
+      grade: CartonEvidence['grade'];
+      packingDigest: string;
+      weightSource: WeightSource | null;
+    }>(`
+      SELECT s.position, s.carton AS cartonId, s.grams, c.grade, p.digest AS packingDigest,
+             s.weight_source AS weightSource
       FROM slots s
       JOIN carton_claims a ON a.shipment = s.shipment AND a.carton = s.carton AND a.load = s.load
       JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
@@ -81,6 +92,19 @@ export function confirmRelease(db: WarehouseDatabase, shipmentId: string, loadId
       WHERE s.shipment = ? AND s.load = ?
       ORDER BY s.position
     `, shipmentId, loadId);
+    const cartons: CartonEvidence[] = rows.map((row) => {
+      const evidence: CartonEvidence = {
+        position: row.position,
+        cartonId: row.cartonId,
+        grams: row.grams,
+        grade: row.grade,
+        packingDigest: row.packingDigest,
+      };
+      if (row.weightSource === 'PACK_SCALE' || row.weightSource === 'LOAD_SCALE') {
+        evidence.weightSource = row.weightSource;
+      }
+      return evidence;
+    });
     const recorded = db.one<{ rows: number }>(
       'SELECT rows FROM packets WHERE shipment = ? AND id = ?', shipmentId, loadId,
     );
@@ -92,10 +116,11 @@ export function confirmRelease(db: WarehouseDatabase, shipmentId: string, loadId
       seal: load.seal, loadDigest: load.digest, operator, confirmedAt: check.at, grams: load.grams, cartons,
     });
     const digest = receipt.subarray(-32).toString('hex');
+    const format = receipt.subarray(0, 4).toString('ascii') === 'CQR2' ? 'CQR2' : 'CQR1';
     db.sql.prepare(`
       INSERT INTO releases (shipment, load, operator, confirmed_at, digest, body) VALUES (?, ?, ?, ?, ?, ?)
     `).run(shipmentId, loadId, operator, check.at, digest, receipt);
-    return { outcome: 'released', digest, confirmedAt: check.at };
+    return { outcome: 'released', digest, confirmedAt: check.at, format };
   });
 }
 
